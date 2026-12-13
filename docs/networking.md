@@ -362,7 +362,7 @@ Pod. The pieces:
 `qrab-node-agent` (`projects/node-agent`) is a privileged per-node agent with
 host PIDs. It runs as a DaemonSet in `qrab-node`
 (`contrib/kubernetes/node-agent/base/`) and ships in the operator image with
-`ip` and `nft`. A site overlay of that base pins its image, as for the
+`ip`, `tc` and `nft`. A site overlay of that base pins its image, as for the
 operator ([operator.md](operator.md#the-node-agent) installs it). Besides
 the tap datapath, the agent hands KVM VMs their `/dev/kvm` descriptors
 ([KVM acceleration](operator.md#kvm-acceleration)). It watches the `qrab`
@@ -375,6 +375,15 @@ Pod's network namespace. There it:
   (`IFF_TAP|IFF_NO_PI|IFF_MULTI_QUEUE|IFF_VNET_HDR`) named `qt` plus 12 hex
   digits, with a MAC derived from the VM UID and NIC name. Both are the same
   on every node;
+- gives the tap a `noqueue` root qdisc before it first comes up. Otherwise
+  the kernel attaches its default, `mq`, with a child qdisc for each of
+  tun's 256 possible queues: several MiB of kernel memory per tap that no
+  cgroup is charged for. tun drops when a queue's ring is full rather than
+  stopping the queue (unless the tap has `IFF_BACKPRESSURE`, which the agent
+  does not set), so the kernel's default qdiscs never build a queue. A tap
+  that an older agent brought up with the default is switched in place on
+  the next apply, with the guest running (frames sent to it during the
+  switch, about a millisecond, are dropped);
 - gives the tap `169.254.1.1/32` and `eth0`'s MTU, routes the guest's /32 to
   it, and installs a permanent neighbour entry for the guest's MAC (the
   operator's `nic::mac`);
@@ -406,7 +415,8 @@ refuses while any process still holds a queue of that tap. Otherwise it
 attaches N fresh queues and opens N vhost-net descriptors, then sends both
 sets with `SCM_RIGHTS`, ready for `-netdev tap,fds=…,vhost=on,vhostfds=…`.
 The agent keeps no tap or vhost-net descriptors. Restarting it re-applies
-every plan, which changes nothing, and leaves QEMU's queues alone.
+every plan, which changes nothing (apart from the one-time `noqueue`
+switch of taps an older agent brought up), and leaves QEMU's queues alone.
 `qrab-node-agent request NIC [N]` runs the client side for diagnosis.
 
 At start it opens `/dev/net/tun` and `/dev/vhost-net`, which also loads
@@ -415,9 +425,12 @@ Checks:
 
 - `cargo test -p qrab-node-agent`: unit tests and doctests.
 - Its `tests/netns.rs` builds a plan in throwaway namespaces, passes a
-  working queue to another namespace and checks the default route survives;
-  it also gets a lease from the DHCP responder over a veth.
-  It needs root, `ip` and `nft`, and skips without them.
+  working queue to another namespace, carries frames both ways through it
+  and checks the default route survives and the tap has only a `noqueue`
+  root qdisc, also after starting from the kernel's default; it also gets a
+  lease from the DHCP responder over a veth.
+  It needs `ip` and `tc`; it skips without root, `/dev/net/tun` or
+  `/dev/vhost-net`.
 - `contrib/kubernetes/node-agent/check-status-policy.sh` checks the status
   policy against a cluster: it installs a uniquely named copy of the policy
   and a throwaway anchor Pod in `qrab`, tries each case as a server-side dry

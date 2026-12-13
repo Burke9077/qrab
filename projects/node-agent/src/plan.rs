@@ -1,6 +1,7 @@
-//! What one NIC's anchor network namespace must look like, as `ip` commands,
-//! sysctls and an nftables ruleset. Every step is idempotent so the agent can
-//! re-apply the whole plan after a restart without disturbing a running guest.
+//! What one NIC's anchor network namespace must look like, as `ip` and `tc`
+//! commands, sysctls and an nftables ruleset. Every step is idempotent so the
+//! agent can re-apply the whole plan after a restart without disturbing a
+//! running guest.
 use crate::{GUEST_GATEWAY, authz, identity};
 use k8s_openapi::api::core::v1::Pod;
 use std::net::Ipv4Addr;
@@ -11,6 +12,14 @@ pub const UPLINK: &str = "eth0";
 pub const UPLINK_PLACEHOLDER: &str = "169.254.1.2/32";
 /// nftables table holding the guest's DNS redirect.
 pub const NFT_TABLE: &str = "qrab_node_agent";
+/// The tap's root qdisc. A multiqueue tap brought up without one gets the
+/// kernel's default `mq`, with a child qdisc for each of tun's 256 possible
+/// queues, mostly `pfifo_fast` with its own rings and per-CPU statistics:
+/// several MiB of kernel memory per tap, charged to no cgroup. tun drops
+/// when a queue's ring is full rather than stopping the queue (unless the
+/// tap has `IFF_BACKPRESSURE`, which the agent does not set), so the
+/// kernel's default qdiscs never build a queue.
+pub const TAP_QDISC: &str = "noqueue";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NicPlan {
@@ -51,6 +60,16 @@ impl NicPlan {
             guest_mac: identity::guest_mac(uid, nic),
             guest_ip,
         })
+    }
+
+    /// The `tc` command that gives the tap its root qdisc, [`TAP_QDISC`].
+    /// It runs before [`Self::link_commands`] bring the tap up, so the
+    /// kernel never attaches its default. On a tap that already has it, it
+    /// changes nothing; a tap brought up with the default is switched.
+    pub fn qdisc_command(&self) -> Vec<String> {
+        ["qdisc", "replace", "dev", &self.tap, "root", TAP_QDISC]
+            .map(str::to_owned)
+            .to_vec()
     }
 
     /// `ip` commands for an existing tap, run inside the anchor's namespace
@@ -204,6 +223,10 @@ mod tests {
         let tap = plan.tap.clone();
         let mac = plan.tap_mac.clone();
         let words = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            plan.qdisc_command(),
+            words(&format!("qdisc replace dev {tap} root noqueue"))
+        );
         assert_eq!(
             plan.link_commands(1500),
             vec![
