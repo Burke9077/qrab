@@ -138,9 +138,10 @@ pub struct CloudInit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(regex(pattern = r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"))]
     pub hostname: Option<String>,
-    /// user-data passed through verbatim, at most 32 KiB. It is stored in
-    /// the VM's operator-owned ConfigMap; reference no secret you would not
-    /// put there. Absent means an empty `#cloud-config`.
+    /// user-data passed through verbatim, at most 32 KiB (32768 bytes of
+    /// UTF-8, not characters). It is stored in the VM's operator-owned
+    /// ConfigMap; reference no secret you would not put there. Absent means
+    /// an empty `#cloud-config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 32768))]
     pub user_data: Option<String>,
@@ -515,6 +516,17 @@ pub fn crd() -> serde_json::Value {
         nics["items"]["properties"]["securityGroups"]["x-kubernetes-list-type"] =
             serde_json::json!("set");
     }
+    // maxLength counts code points; the operator and the manager count UTF-8
+    // bytes. The byte rule makes admission refuse what reconcile would, and
+    // maxLength still bounds the rule's estimated cost. With the default
+    // reason, FieldValueInvalid, the API server quotes the whole value in
+    // its error and in its warnings about stored objects; Forbidden carries
+    // no value.
+    value["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["cloudInit"]["properties"]["userData"]["x-kubernetes-validations"] = serde_json::json!([
+        {"rule":"size(bytes(self)) <= 32768", "message":"userData must be at most 32768 bytes of UTF-8",
+         "reason":"FieldValueForbidden"}
+    ]);
     value["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
         ["stateVolumeClaim"]["x-kubernetes-validations"] = serde_json::json!([
         {"rule":"self == oldSelf", "message":"stateVolumeClaim is immutable; identity migration must be deliberate"}

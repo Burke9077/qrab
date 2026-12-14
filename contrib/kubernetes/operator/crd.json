@@ -73,10 +73,17 @@
                         "type": "string"
                       },
                       "userData": {
-                        "description": "user-data passed through verbatim, at most 32 KiB. It is stored in\nthe VM's operator-owned ConfigMap; reference no secret you would not\nput there. Absent means an empty `#cloud-config`.",
+                        "description": "user-data passed through verbatim, at most 32 KiB (32768 bytes of\nUTF-8, not characters). It is stored in the VM's operator-owned\nConfigMap; reference no secret you would not put there. Absent means\nan empty `#cloud-config`.",
                         "maxLength": 32768,
                         "nullable": true,
-                        "type": "string"
+                        "type": "string",
+                        "x-kubernetes-validations": [
+                          {
+                            "message": "userData must be at most 32768 bytes of UTF-8",
+                            "reason": "FieldValueForbidden",
+                            "rule": "size(bytes(self)) <= 32768"
+                          }
+                        ]
                       }
                     },
                     "type": "object"
