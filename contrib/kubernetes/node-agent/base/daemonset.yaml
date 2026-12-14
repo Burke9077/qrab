@@ -44,7 +44,9 @@ spec:
         # a site overlay pins the real registry and digest with kustomize
         # `images:`.
         image: registry.example.org/qrab/operator@sha256:0000000000000000000000000000000000000000000000000000000000000000
-        imagePullPolicy: Always
+        # Pinned by digest, so a restart on a node that holds the image
+        # needs no registry.
+        imagePullPolicy: IfNotPresent
         command: [/usr/local/bin/qrab-node-agent]
         env:
         - name: NODE_NAME

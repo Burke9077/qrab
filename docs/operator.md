@@ -35,6 +35,12 @@ sets them.
 | Manager image | `QRAB_VM_IMAGE` (required): `<registry>[:port]/<path>@sha256:<digest>`. A VM's `spec.image` may only name another digest of that repository. The CRD accepts any digest-pinned reference; a site overlay may narrow its pattern to its own registry. |
 | Operator image | The Deployment's image, pinned by the site overlay (kustomize `images:`). The image importer's `QRAB_IMAGE_JOB_IMAGE` must likewise be pinned by digest. |
 
+VM Pods, NIC anchors and qrab-node-agent use `imagePullPolicy: IfNotPresent`:
+their images are pinned by digest, so on a node that already holds the image
+they start without reaching the registry. Pods created by an earlier release
+keep `Always` until they are next replaced; an upgrade does not replace them
+for it.
+
 A site overlay is a kustomization of its own.
 A minimal one pins both images:
 

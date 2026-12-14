@@ -45,6 +45,28 @@ pub const NODE_AGENT_DIR: &str = "/run/qrab-node-agent";
 const NODE_AGENT_VOLUME: &str = "node-agent";
 /// `kubectl exec`/`logs` without `-c` reach the VM owner, not a sidecar.
 pub const DEFAULT_CONTAINER: &str = "kubectl.kubernetes.io/default-container";
+/// The image pull policy of VM Pods and NIC anchors. Their images are pinned
+/// by digest (`QRAB_VM_IMAGE` and `spec.image` must be), so a pull cannot
+/// change what runs; pulling only a missing image lets a node that holds it
+/// start the Pod while the registry is unreachable.
+pub const PULL_POLICY: &str = "IfNotPresent";
+/// The pull policy that template hashes cover, as earlier releases rendered
+/// it. [`set_pull_policy`] replaces it after hashing.
+pub(crate) const HASHED_PULL_POLICY: &str = "Always";
+
+/// Give a rendered Pod's containers [`PULL_POLICY`]. Called after the
+/// template hash is computed, so the hash is the one earlier releases wrote
+/// and an upgrade replaces no Pod: live Pods keep `Always` until they are
+/// next recreated. `pod_matches` ignores the field for the same reason.
+pub(crate) fn set_pull_policy(pod: &mut Value) {
+    for container in pod["spec"]["containers"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        container["imagePullPolicy"] = json!(PULL_POLICY);
+    }
+}
 const CPU_LIMIT_OVERHEAD_MILLIS: u32 = 1000;
 // Headroom beside the guest for QEMU and the manager; the rollout measures
 // QEMU RSS before these change.
@@ -706,7 +728,7 @@ pub fn render_disks(
         "restartPolicy":"Never","terminationGracePeriodSeconds":20,
         "securityContext":{"runAsNonRoot":true,"runAsUser":10001,"runAsGroup":10001,"fsGroup":10001,"fsGroupChangePolicy":"OnRootMismatch","seccompProfile":{"type":"RuntimeDefault"}},
         "tolerations":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}],
-        "containers":[{"name":"manager","image":image,"imagePullPolicy":"Always","command":["qrab-manager"],"args":["run","--config","/etc/qrab/vm.json"],
+        "containers":[{"name":"manager","image":image,"imagePullPolicy":HASHED_PULL_POLICY,"command":["qrab-manager"],"args":["run","--config","/etc/qrab/vm.json"],
             "env":[{"name":"QRAB_RESOURCE_SCOPE","value":"container"},{"name":"QRAB_NODE_NAME","valueFrom":{"fieldRef":{"fieldPath":"spec.nodeName"}}},{"name":"QRAB_POD_NAME","valueFrom":{"fieldRef":{"fieldPath":"metadata.name"}}},{"name":"QRAB_POD_NAMESPACE","valueFrom":{"fieldRef":{"fieldPath":"metadata.namespace"}}},{"name":"QRAB_IMAGE","value":image}],
 
             "resources":GuestSize::of(vm).container_resources(),
@@ -832,6 +854,7 @@ pub fn render_disks(
         .remove("resources");
     let identity = json!({"pod":template,"config":boot_identity(&config_data)?,"restartNonce":vm.spec.restart_nonce});
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
+    set_pull_policy(&mut pod);
     let annotations = pod["metadata"]["annotations"]
         .as_object_mut()
         .expect("annotations");
@@ -937,7 +960,9 @@ pub fn pod_matches(actual: &Pod, desired: &Desired) -> bool {
     let mut actual_spec = serde_json::to_value(&actual.spec).expect("Pod serializes");
     let mut desired_spec = serde_json::to_value(&desired.pod.spec).expect("Pod serializes");
     for spec in [&mut actual_spec, &mut desired_spec] {
-        // Container resources are reconciled in place by `plan_resize`.
+        // Container resources are reconciled in place by `plan_resize`. The
+        // pull policy is outside the hash (`set_pull_policy`): a Pod that an
+        // earlier release created with `Always` is still current.
         for container in spec
             .get_mut("containers")
             .and_then(Value::as_array_mut)
@@ -946,6 +971,7 @@ pub fn pod_matches(actual: &Pod, desired: &Desired) -> bool {
         {
             if let Some(container) = container.as_object_mut() {
                 container.remove("resources");
+                container.remove("imagePullPolicy");
             }
         }
         if let Some(gates) = spec

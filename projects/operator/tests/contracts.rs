@@ -208,6 +208,30 @@ fn mutable_image_or_security_or_selector_drift_is_detected() {
 }
 
 #[test]
+fn digest_pinned_vm_images_are_pulled_only_when_missing_without_restarting_vms() {
+    let desired = resources::render(&vm(), &settings()).unwrap();
+    let pod = serde_json::to_value(&desired.pod).unwrap();
+    assert_eq!(
+        pod["spec"]["containers"][0]["imagePullPolicy"],
+        "IfNotPresent"
+    );
+    // The template hash is the one earlier releases wrote, which rendered
+    // `Always`, so an upgrade replaces no VM Pod.
+    #[cfg(feature = "node-agent")]
+    assert_eq!(
+        desired.hash,
+        "1a0c37e5efa938129bfd1e1e5c6b920c25babaf31b3ec43f8fc6481924380d9c"
+    );
+    // A Pod an earlier release created is still current.
+    let mut previous = pod.clone();
+    previous["spec"]["containers"][0]["imagePullPolicy"] = json!("Always");
+    assert!(resources::pod_matches(
+        &serde_json::from_value(previous).unwrap(),
+        &desired
+    ));
+}
+
+#[test]
 fn metadata_and_status_updates_do_not_change_the_template_but_restart_nonce_does() {
     let mut vm = vm();
     let first = resources::render(&vm, &settings()).unwrap();
