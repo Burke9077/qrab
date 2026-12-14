@@ -277,7 +277,9 @@ patches:
 - **Placement.** The anchor is created once the VM Pod is scheduled and is
   pinned to that node (`matchFields metadata.name`). A VM Pod on another node
   gets new anchors; anchors on other nodes are annotated
-  `qrab.dev/retire-after` and then deleted.
+  `qrab.dev/retire-after` and then deleted. Like a DaemonSet Pod, an anchor
+  tolerates `node.kubernetes.io/unschedulable`, so one recreated while its
+  node is cordoned or drained still starts there; the VM Pod does not.
 - **Readiness and status.** qrab-node-agent builds the NIC's tap in the anchor's
   network namespace and sets the anchor's readiness gate
   `qrab.dev/nic-plumbed`. `status.nics` reports `name`, `mac`,

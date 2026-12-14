@@ -182,6 +182,15 @@ pub fn render_anchor(
             "securityContext":security,"terminationMessagePolicy":"FallbackToLogsOnError"}]
     }});
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&pod)?));
+    // The anchor can run only on the VM Pod's node, so like a DaemonSet Pod
+    // it tolerates the cordon: one recreated while the node is cordoned or
+    // drained would otherwise stay Pending and leave the running guest
+    // without its NIC. Added after hashing, so anchors created before it
+    // still match and an upgrade replaces none of them.
+    pod["spec"]["tolerations"]
+        .as_array_mut()
+        .expect("tolerations")
+        .push(json!({"key":"node.kubernetes.io/unschedulable","operator":"Exists","effect":"NoSchedule"}));
     annotations.insert(HASH.into(), json!(hash));
     pod["metadata"]["annotations"] = Value::Object(annotations);
     labels.extend(security_group_labels(nic));
