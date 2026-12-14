@@ -33,13 +33,33 @@ sets them.
 | Setting | Where it comes from |
 | --- | --- |
 | Manager image | `QRAB_VM_IMAGE` (required): `<registry>[:port]/<path>@sha256:<digest>`. A VM's `spec.image` may only name another digest of that repository. The CRD accepts any digest-pinned reference; a site overlay may narrow its pattern to its own registry. |
+| VM image pull policy | `QRAB_VM_IMAGE_PULL_POLICY`: `IfNotPresent` (default) or `Always`, for VM Pods and NIC anchors. |
 | Operator image | The Deployment's image, pinned by the site overlay (kustomize `images:`). The image importer's `QRAB_IMAGE_JOB_IMAGE` must likewise be pinned by digest. |
 
-VM Pods, NIC anchors and qrab-node-agent use `imagePullPolicy: IfNotPresent`:
-their images are pinned by digest, so on a node that already holds the image
-they start without reaching the registry. Pods created by an earlier release
-keep `Always` until they are next replaced; an upgrade does not replace them
-for it.
+VM Pods, NIC anchors and qrab-node-agent use `imagePullPolicy: IfNotPresent`
+by default. Their images are pinned by digest, so the policy never changes
+which image runs; on a node that already holds the image they start while the
+registry is unreachable. Pods created by an earlier release keep `Always`
+until they are next replaced; an upgrade does not replace them for it.
+
+With `IfNotPresent` the registry is not asked again for an image the node
+already holds. On Kubernetes 1.35 and later the kubelet's
+`KubeletEnsureSecretPulledImages` (on by default) still re-checks credentials
+when a Pod whose ServiceAccount or pull Secret did not pull a cached image
+asks for it, which covers another workload or another QRAB installation on
+the same node. It does not notice that a ServiceAccount has lost pull access
+since it pulled the image, registry policies applied to an image after it was
+pulled, or images loaded onto the node outside the kubelet (set the kubelet's
+`imagePullCredentialsVerificationPolicy: AlwaysVerify` for those). A site
+that needs the registry to authorize every start sets
+`QRAB_VM_IMAGE_PULL_POLICY=Always`, and patches the node agent's DaemonSet to
+`imagePullPolicy: Always` if it wants the same for the agent. Every VM start,
+anchor start and NIC hot-plug then needs the registry, and a registry outage
+stops them.
+
+Changing `QRAB_VM_IMAGE_PULL_POLICY` restarts no VM. VM Pods created after
+the operator restarts use the new value; running NIC anchors keep their
+policy, including when their container restarts, until they are replaced.
 
 A site overlay is a kustomization of its own.
 A minimal one pins both images:

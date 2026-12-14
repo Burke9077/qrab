@@ -106,6 +106,7 @@ impl Fixture {
             settings: Settings {
                 namespace: "qrab".into(),
                 vm_image: format!("fixture@sha256:{}", "a".repeat(64)),
+                vm_image_pull_policy: Default::default(),
                 #[cfg(feature = "node-agent")]
                 nic_addresses: None,
             },

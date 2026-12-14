@@ -182,7 +182,7 @@ pub fn render_anchor(
             "securityContext":security,"terminationMessagePolicy":"FallbackToLogsOnError"}]
     }});
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&pod)?));
-    crate::resources::set_pull_policy(&mut pod);
+    crate::resources::set_pull_policy(&mut pod, settings.vm_image_pull_policy);
     annotations.insert(HASH.into(), json!(hash));
     pod["metadata"]["annotations"] = Value::Object(annotations);
     labels.extend(security_group_labels(nic));

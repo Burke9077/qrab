@@ -135,6 +135,7 @@ fn settings() -> Settings {
             "registry.example.org/qrab/manager@sha256:{}",
             "a".repeat(64)
         ),
+        vm_image_pull_policy: Default::default(),
         #[cfg(feature = "node-agent")]
         nic_addresses: None,
     }
@@ -278,6 +279,7 @@ pub(crate) async fn server_backend(
                 "registry.example.org/qrab/manager@sha256:{}",
                 "a".repeat(64)
             ),
+            vm_image_pull_policy: Default::default(),
             #[cfg(feature = "node-agent")]
             nic_addresses: None,
         },
@@ -718,6 +720,7 @@ async fn config_apply_does_not_clobber_a_foreign_replacement_after_ownership_get
             "registry.example.org/qrab/manager@sha256:{}",
             "a".repeat(64)
         ),
+        vm_image_pull_policy: Default::default(),
         #[cfg(feature = "node-agent")]
         nic_addresses: None,
     };

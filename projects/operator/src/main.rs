@@ -8,8 +8,11 @@ use kube::{
     runtime::{Controller, watcher},
 };
 use qrab_operator::{
-    api::VirtualMachine, context::Context, controller, resources::pinned_repository,
-    settings::Settings,
+    api::VirtualMachine,
+    context::Context,
+    controller,
+    resources::pinned_repository,
+    settings::{PULL_POLICY_ENV, PullPolicy, Settings},
 };
 use std::sync::Arc;
 
@@ -80,6 +83,17 @@ async fn run() -> Result<()> {
         pinned_repository(&vm_image).is_some(),
         "QRAB_VM_IMAGE must pin the manager image by digest: <registry>/<path>@sha256:<digest>"
     );
+    // Not Never: a node without the image could not start the VM.
+    let vm_image_pull_policy = PullPolicy::from_env(
+        std::env::var_os(PULL_POLICY_ENV)
+            .map(|value| value.to_string_lossy().into_owned())
+            .as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    tracing::info!(
+        pull_policy = vm_image_pull_policy.as_str(),
+        "VM Pod and NIC anchor image pull policy"
+    );
     #[cfg(feature = "node-agent")]
     // Opt-in stable NIC addresses: needs Cilium multi-pool IPAM, and frr-k8s
     // base configurations labelled qrab.dev/nic-route-base with
@@ -95,6 +109,7 @@ async fn run() -> Result<()> {
     let settings = Settings {
         namespace,
         vm_image,
+        vm_image_pull_policy,
         #[cfg(feature = "node-agent")]
         nic_addresses,
     };

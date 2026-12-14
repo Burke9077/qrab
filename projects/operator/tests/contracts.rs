@@ -4,6 +4,7 @@ use kube::ResourceExt;
 use qrab_operator::{
     api::{self},
     meta, resources,
+    settings::{PullPolicy, Settings},
 };
 use serde_json::{Value, json};
 use support::{settings, vm};
@@ -209,26 +210,39 @@ fn mutable_image_or_security_or_selector_drift_is_detected() {
 
 #[test]
 fn digest_pinned_vm_images_are_pulled_only_when_missing_without_restarting_vms() {
-    let desired = resources::render(&vm(), &settings()).unwrap();
-    let pod = serde_json::to_value(&desired.pod).unwrap();
-    assert_eq!(
-        pod["spec"]["containers"][0]["imagePullPolicy"],
-        "IfNotPresent"
-    );
-    // The template hash is the one earlier releases wrote, which rendered
-    // `Always`, so an upgrade replaces no VM Pod.
-    #[cfg(feature = "node-agent")]
-    assert_eq!(
-        desired.hash,
-        "1a0c37e5efa938129bfd1e1e5c6b920c25babaf31b3ec43f8fc6481924380d9c"
-    );
-    // A Pod an earlier release created is still current.
-    let mut previous = pod.clone();
-    previous["spec"]["containers"][0]["imagePullPolicy"] = json!("Always");
-    assert!(resources::pod_matches(
-        &serde_json::from_value(previous).unwrap(),
-        &desired
-    ));
+    let policies = [PullPolicy::IfNotPresent, PullPolicy::Always];
+    let desired = policies.map(|policy| {
+        let settings = Settings {
+            vm_image_pull_policy: policy,
+            ..settings()
+        };
+        resources::render(&vm(), &settings).unwrap()
+    });
+    assert_eq!(PullPolicy::default(), PullPolicy::IfNotPresent);
+    for (policy, rendered) in policies.iter().zip(&desired) {
+        let pod = serde_json::to_value(&rendered.pod).unwrap();
+        assert_eq!(
+            pod["spec"]["containers"][0]["imagePullPolicy"],
+            policy.as_str()
+        );
+        // The template hash is the one earlier releases wrote, which
+        // rendered `Always`, whatever QRAB_VM_IMAGE_PULL_POLICY says, so
+        // neither an upgrade nor a change of the setting replaces a VM Pod.
+        assert_eq!(rendered.hash, desired[0].hash);
+        #[cfg(feature = "node-agent")]
+        assert_eq!(
+            rendered.hash,
+            "1a0c37e5efa938129bfd1e1e5c6b920c25babaf31b3ec43f8fc6481924380d9c"
+        );
+        // A Pod created under either value, or by an earlier release (which
+        // rendered what `Always` renders), is still current under both.
+        for current in &desired {
+            assert!(resources::pod_matches(
+                &serde_json::from_value(pod.clone()).unwrap(),
+                current
+            ));
+        }
+    }
 }
 
 #[test]
