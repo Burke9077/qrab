@@ -405,6 +405,12 @@ impl Agent {
                 }
             }
         }
+        if frozen.is_empty() {
+            // As qemu-ga: a freeze that froze nothing, such as one of vfat
+            // only, leaves the agent thawed, with no thaw owed.
+            state.frozen = false;
+            return Ok(0);
+        }
         state.generation += 1;
         state.deadline = Some(Instant::now() + self.config.freeze_timeout);
         self.shared.wake.notify_all();
