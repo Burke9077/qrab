@@ -40,9 +40,9 @@ spec:
         effect: NoSchedule
       containers:
       - name: node-agent
-        # The operator image ships this binary with ip and nft. Placeholder:
-        # a site overlay pins the real registry and digest with kustomize
-        # `images:`.
+        # The operator image ships this binary with ip, tc and nft.
+        # Placeholder: a site overlay pins the real registry and digest with
+        # kustomize `images:`.
         image: registry.example.org/qrab/operator@sha256:0000000000000000000000000000000000000000000000000000000000000000
         imagePullPolicy: Always
         command: [/usr/local/bin/qrab-node-agent]

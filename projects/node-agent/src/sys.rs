@@ -74,15 +74,25 @@ pub fn in_namespace<T: Send + 'static>(
 
 /// `ip <args>` in the calling thread's network namespace.
 pub fn ip(args: &[String]) -> io::Result<String> {
-    let output = Command::new("ip")
+    iproute2("ip", args)
+}
+
+/// `tc <args>` in the calling thread's network namespace.
+pub fn tc(args: &[String]) -> io::Result<String> {
+    iproute2("tc", args)
+}
+
+fn iproute2(program: &str, args: &[String]) -> io::Result<String> {
+    let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .output()?;
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("{program}: {e}")))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     Err(io::Error::other(format!(
-        "ip {}: {}",
+        "{program} {}: {}",
         args.join(" "),
         String::from_utf8_lossy(&output.stderr).trim()
     )))
@@ -236,14 +246,17 @@ fn nft(ruleset: &str) -> io::Result<()> {
 }
 
 /// Apply `plan` in the calling thread's (anchor) namespace: create the tap
-/// if needed, route the guest's /32 and gateway to it, redirect DNS when a
-/// resolver is given, and finally take the address off `eth0`. Re-applying
-/// a finished plan changes nothing. Returns the tap's MTU, which the DHCP
-/// responder offers the guest.
+/// if needed and set its root qdisc before it first comes up, route the
+/// guest's /32 and gateway to it, redirect DNS when a resolver is given, and
+/// finally take the address off `eth0`. Re-applying a finished plan changes
+/// nothing. Returns the tap's MTU, which the DHCP responder offers the guest.
 pub fn apply(plan: &NicPlan, resolver: Option<Ipv4Addr>) -> io::Result<u32> {
     if !tap_exists(&plan.tap) {
         create_persistent_tap(&plan.tap)?;
     }
+    // Before any link command: once the tap is up, the kernel has already
+    // allocated its default qdiscs.
+    tc(&plan.qdisc_command())?;
     let uplink = ip_words(&["-o", "link", "show", "dev", UPLINK])?;
     let mtu =
         crate::plan::mtu(&uplink).ok_or_else(|| io::Error::other("cannot read the eth0 MTU"))?;

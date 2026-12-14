@@ -23,7 +23,7 @@ LABEL org.opencontainers.image.source="${QRAB_SOURCE_URL}" \
       org.opencontainers.image.revision="${QRAB_REVISION}" \
       org.opencontainers.image.description="Minimal namespaced qrab VirtualMachine operator"
 # qemu-utils: qemu-img for the image importer's Jobs.
-# iproute2 and nftables: ip and nft for qrab-node-agent.
+# iproute2 and nftables: ip, tc and nft for qrab-node-agent.
 RUN sh /usr/local/libexec/qrab-apt-https && apt-get update --error-on=any \
     && apt-get install -y --no-install-recommends ca-certificates qemu-utils \
         iproute2 nftables \

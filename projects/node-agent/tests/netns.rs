@@ -1,11 +1,13 @@
 //! Real kernel check in throwaway network namespaces: the plan applied to a
 //! stand-in anchor, and a tap queue passed over the wire protocol to a
-//! process in another namespace still carries frames. Needs root
-//! (CAP_SYS_ADMIN, CAP_NET_ADMIN), `ip`, /dev/net/tun and /dev/vhost-net;
-//! skipped with a printed reason otherwise.
+//! process in another namespace still carries frames. Needs `ip` and
+//! `tc`, and root (CAP_SYS_ADMIN, CAP_NET_ADMIN), /dev/net/tun and
+//! /dev/vhost-net; skipped with a printed reason without root or the
+//! devices.
 use qrab_node_agent::{identity, plan::NicPlan, sys, wire};
 use rustix::{
-    net::{AddressFamily, RecvFlags, SocketType, eth, sockopt::Timeout},
+    event::{PollFd, PollFlags, Timespec},
+    net::{AddressFamily, RecvFlags, SendFlags, SocketType, eth, sockopt::Timeout},
     thread::UnshareFlags,
 };
 use std::{
@@ -152,6 +154,37 @@ fn ip(words: &str) -> io::Result<String> {
     sys::ip(&words.split(' ').map(str::to_owned).collect::<Vec<_>>())
 }
 
+/// A stand-in for the anchor's Cilium veth in the calling thread's
+/// namespace: eth0 holding the guest's /32.
+fn stand_in_anchor(guest_ip: &str) -> io::Result<()> {
+    ip("link set lo up")?;
+    ip("link add eth0 mtu 1400 type dummy")?;
+    ip(&format!("addr add {guest_ip}/32 dev eth0"))?;
+    ip("link set eth0 up")?;
+    // Cilium's Pod routes: the gateway on-link, then the default via it.
+    ip("route add 10.99.9.1 dev eth0 scope link")?;
+    ip("route add default via 10.99.9.1 dev eth0").map(drop)
+}
+
+/// The tap's root qdisc as `tc` shows it (with its handle), when that is a
+/// `noqueue` and the tap's only qdisc: no default `mq` and none of its
+/// per-queue children.
+fn noqueue_root(tap: &str) -> io::Result<Option<String>> {
+    let link = ip(&format!("-o link show dev {tap}"))?;
+    let qdiscs = sys::tc(&["qdisc", "show", "dev", tap].map(str::to_owned))?;
+    let mut lines = qdiscs.lines();
+    Ok(match (lines.next(), lines.next()) {
+        (Some(root), None)
+            if link.contains("qdisc noqueue")
+                && root.starts_with("qdisc noqueue ")
+                && root.contains(" root ") =>
+        {
+            Some(root.to_owned())
+        }
+        _ => None,
+    })
+}
+
 fn packet_socket(ifname: &str) -> io::Result<OwnedFd> {
     let socket = rustix::net::socket(AddressFamily::PACKET, SocketType::RAW, Some(eth::ALL))?;
     let index = rustix::net::netdevice::name_to_index(&socket, ifname)?;
@@ -189,6 +222,56 @@ fn saw(socket: &OwnedFd, marker: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Wait for a frame carrying `marker` on any of a tap's queues.
+fn received(queues: &[OwnedFd], marker: &[u8]) -> bool {
+    let mut buffer = [0u8; 2048];
+    let timeout = Timespec {
+        tv_sec: 2,
+        tv_nsec: 0,
+    };
+    for _ in 0..50 {
+        let mut ready: Vec<_> = queues
+            .iter()
+            .map(|queue| PollFd::new(queue, PollFlags::IN))
+            .collect();
+        if !matches!(rustix::event::poll(&mut ready, Some(&timeout)), Ok(1..)) {
+            return false;
+        }
+        let readable: Vec<_> = ready
+            .iter()
+            .map(|fd| fd.revents().contains(PollFlags::IN))
+            .collect();
+        for (queue, _) in queues.iter().zip(readable).filter(|(_, r)| *r) {
+            match rustix::io::read(queue, &mut buffer) {
+                Ok(n) if buffer[..n].windows(marker.len()).any(|w| w == marker) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Send one Ethernet frame out of the tap a packet socket is bound to, as
+/// the anchor forwards to the guest: through the tap's qdisc.
+fn send_to_guest(socket: &OwnedFd, guest_mac: &str, tap_mac: &str, marker: &[u8]) {
+    let mac = |m: &str| -> Vec<u8> {
+        m.split(':')
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect()
+    };
+    let mut frame = mac(guest_mac);
+    frame.extend(mac(tap_mac));
+    frame.extend([0x88, 0xb5]);
+    frame.extend(marker);
+    frame.resize(frame.len().max(60), 0);
+    assert_eq!(
+        rustix::net::send(socket, &frame, SendFlags::empty()),
+        Ok(frame.len()),
+        "send through the tap"
+    );
 }
 
 /// Write one Ethernet frame (after the 10-byte virtio-net header the tap
@@ -231,15 +314,13 @@ fn a_tap_built_in_one_namespace_works_from_another() {
     };
     let check = plan.clone();
     let packets = sys::in_netns(&anchor.path, move || {
-        // A stand-in for the anchor's Cilium veth: eth0 holding the /32.
-        ip("link set lo up")?;
-        ip("link add eth0 mtu 1400 type dummy")?;
-        ip("addr add 10.99.0.7/32 dev eth0")?;
-        ip("link set eth0 up")?;
-        // Cilium's Pod routes: the gateway on-link, then the default via it.
-        ip("route add 10.99.9.1 dev eth0 scope link")?;
-        ip("route add default via 10.99.9.1 dev eth0")?;
+        stand_in_anchor("10.99.0.7")?;
         sys::apply(&check, None)?;
+        let root = noqueue_root(&check.tap)?;
+        assert!(
+            root.is_some(),
+            "the tap came up without the kernel's default qdisc"
+        );
         // Releasing the /32 must not flush the anchor's own routes.
         assert!(
             ip("-4 route show default")?.contains("via 10.99.9.1 dev eth0"),
@@ -269,6 +350,7 @@ fn a_tap_built_in_one_namespace_works_from_another() {
         );
         // Applying a finished plan again is a no-op.
         sys::apply(&check, None)?;
+        assert_eq!(noqueue_root(&check.tap)?, root, "the same root qdisc");
         packet_socket(&check.tap)
     })
     .unwrap();
@@ -297,6 +379,11 @@ fn a_tap_built_in_one_namespace_works_from_another() {
         saw(&packets, b"qrab-node-agent-test-frame"),
         "a frame written in another namespace reached the tap"
     );
+    send_to_guest(&packets, &plan.guest_mac, &plan.tap_mac, b"to-the-guest");
+    assert!(
+        received(&grant.taps, b"to-the-guest"),
+        "a frame the anchor sent through the tap's qdisc reached a queue"
+    );
 
     // The queues are held, and re-applying (an agent restart) leaves them working.
     assert!(
@@ -308,6 +395,41 @@ fn a_tap_built_in_one_namespace_works_from_another() {
     send_frame(&grant.taps[1], &plan.guest_mac, b"after-reapply");
     assert!(saw(&packets, b"after-reapply"), "queues survive a re-apply");
     std::thread::sleep(Duration::from_millis(10));
+}
+
+#[test]
+fn a_tap_brought_up_with_the_default_qdisc_is_switched_once() {
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: needs root to create network namespaces and taps");
+        return;
+    }
+    if let Err(reason) = sys::check_devices() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let anchor = Netns::new();
+    let uid = "6b9f0c44-0000-4000-8000-0000000000bb";
+    let plan = NicPlan {
+        tap: identity::tap_name(uid, "lan"),
+        tap_mac: identity::tap_mac(uid, "lan"),
+        guest_mac: identity::guest_mac(uid, "lan"),
+        guest_ip: "10.99.0.8".parse().unwrap(),
+    };
+    sys::in_netns(&anchor.path, move || {
+        stand_in_anchor("10.99.0.8")?;
+        // As an agent from before the qdisc step left it: up, so the kernel
+        // attached mq with a child for each of tun's possible queues.
+        sys::create_persistent_tap(&plan.tap)?;
+        ip(&format!("link set dev {} up", plan.tap))?;
+        assert!(ip(&format!("-o link show dev {}", plan.tap))?.contains("qdisc mq"));
+        sys::apply(&plan, None)?;
+        let root = noqueue_root(&plan.tap)?;
+        assert!(root.is_some(), "the default qdisc was replaced");
+        sys::apply(&plan, None)?;
+        assert_eq!(noqueue_root(&plan.tap)?, root, "and only once");
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
