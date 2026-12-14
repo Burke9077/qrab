@@ -337,7 +337,10 @@ spec:
   operator never copies user-data into status, events or logs, and its
   validation errors do not quote it.
 - Validation: `hostname` must be a DNS label (1..63 lowercase letters, digits,
-  hyphens), and `userData` must be at most 32 KiB.
+  hyphens), and `userData` must be at most 32 KiB: 32768 bytes of UTF-8, not
+  characters, so non-ASCII text holds fewer characters. The API server
+  refuses a longer value on create and update, at the operator's own limit,
+  and its error does not quote the value.
 - **Static network-config for NICs.** A VM with `spec.nics` always gets a
   seed, even without `cloudInit`. Its network-config v2 is rendered by
   `resources::seed_network_config`, with one entry per NIC:

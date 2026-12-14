@@ -140,6 +140,43 @@ fn crd_publishes_cloud_init_bounds() {
     );
 }
 
+#[test]
+fn admission_and_the_operator_both_limit_user_data_in_utf8_bytes() {
+    let limit = resources::USER_DATA_LIMIT;
+    let crd = qrab_operator::api::crd();
+    let schema = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["cloudInit"]["properties"]["userData"];
+    // maxLength counts code points, so the byte limit is a CEL rule; the
+    // maxLength stays and bounds the rule's estimated cost. Forbidden keeps
+    // the value out of the API server's error, which Invalid would quote.
+    assert_eq!(schema["maxLength"], json!(limit));
+    assert_eq!(
+        schema["x-kubernetes-validations"],
+        json!([{
+            "rule": format!("size(bytes(self)) <= {limit}"),
+            "message": format!("userData must be at most {limit} bytes of UTF-8"),
+            "reason": "FieldValueForbidden"
+        }])
+    );
+
+    // The operator counts the same bytes: it renders multi-byte user-data
+    // up to the limit and refuses values that pass maxLength but not the
+    // rule, which admission now refuses first.
+    let render = |user_data: String| {
+        resources::render(&vm(Some(json!({ "userData": user_data }))), &settings())
+    };
+    render("é".repeat(limit / 2)).unwrap();
+    render("\u{1F600}".repeat(limit / 4)).unwrap();
+    for over in ["é".repeat(limit / 2 + 1), "\u{1F600}".repeat(limit / 4 + 1)] {
+        assert!(over.chars().count() <= limit && over.len() > limit);
+        match render(over) {
+            Err(Error::Invalid(message)) => assert!(message.contains("cloudInit.userData")),
+            Err(other) => panic!("unexpected error {other}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+}
+
 #[cfg(feature = "node-agent")]
 #[test]
 fn network_config_matches_by_mac_and_routes_host_addresses_on_link() {
