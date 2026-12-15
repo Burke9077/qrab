@@ -19,7 +19,10 @@ pub(crate) fn has_owner_gate(pod: &Pod) -> bool {
 pub(crate) fn never_launched(pod: &Pod) -> bool {
     // Gates cannot be added after creation, and our renderer never sets
     // nodeName directly. With this gate and no binding, no kubelet ran it.
-    has_owner_gate(pod) && pod.spec.as_ref().is_some_and(|s| s.node_name.is_none())
+    // Nor did one if the Pod is being deleted unbound: the API refuses to
+    // bind a Pod that has a deletion timestamp, so none ever will.
+    pod.spec.as_ref().is_some_and(|s| s.node_name.is_none())
+        && (has_owner_gate(pod) || pod.metadata.deletion_timestamp.is_some())
 }
 
 pub(crate) fn has_finalizer<K: Resource>(resource: &K, name: &str) -> bool {

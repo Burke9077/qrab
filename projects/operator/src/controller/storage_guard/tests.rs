@@ -25,7 +25,7 @@ pub(crate) fn pod(code: Option<i32>) -> Pod {
     let state = code
         .map(|code| json!({"terminated":{"exitCode":code,"reason":"Completed"}}))
         .unwrap_or(json!({"running":{}}));
-    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"test-vm","namespace":"qrab","uid":"pod-uid","resourceVersion":"1","labels":{"app.kubernetes.io/name":"qrab","qrab.dev/owner-uid":"vm-uid"},"finalizers":[POD_FINALIZER],"ownerReferences":[{"apiVersion":"qrab.dev/v1alpha1","kind":"VirtualMachine","name":"test-vm","uid":"vm-uid","controller":true}]},"spec":{"containers":[{"name":"manager"}]},"status":{"phase":if code.is_some(){"Succeeded"}else{"Running"},"containerStatuses":[{"name":"manager","image":"image","imageID":"image","ready":false,"restartCount":0,"state":state}]}})).unwrap()
+    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"test-vm","namespace":"qrab","uid":"pod-uid","resourceVersion":"1","labels":{"app.kubernetes.io/name":"qrab","qrab.dev/owner-uid":"vm-uid"},"finalizers":[POD_FINALIZER],"ownerReferences":[{"apiVersion":"qrab.dev/v1alpha1","kind":"VirtualMachine","name":"test-vm","uid":"vm-uid","controller":true}]},"spec":{"nodeName":"node-one","containers":[{"name":"manager"}]},"status":{"phase":if code.is_some(){"Succeeded"}else{"Running"},"containerStatuses":[{"name":"manager","image":"image","imageID":"image","ready":false,"restartCount":0,"state":state}]}})).unwrap()
 }
 pub(crate) fn mark_deleting<K: Resource + serde::Serialize + serde::de::DeserializeOwned>(
     resource: &mut K,
@@ -542,6 +542,7 @@ async fn orphan_sweep_keeps_failed_or_foreign_tombstones() {
 fn gated_pod() -> Pod {
     let mut pod = pod(None);
     pod.status = None;
+    pod.spec.as_mut().unwrap().node_name = None;
     pod.spec.as_mut().unwrap().scheduling_gates = Some(
         serde_json::from_value(json!([{"name":OWNER_GATE},{"name":"example.com/another-gate"}]))
             .unwrap(),
@@ -611,6 +612,28 @@ async fn a_gated_unscheduled_pod_can_be_cancelled_without_a_fence() {
             "remove-pod-finalizer",
             "remove-vm-finalizer"
         ]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_opened_pod_stopped_before_binding_is_released_without_a_fence() {
+    // The owner gate is open, but no node bound the Pod (its node was
+    // cordoned, for example) before the VM was stopped.
+    let mut opened = gated_pod();
+    opened.spec.as_mut().unwrap().scheduling_gates = None;
+    opened.status = Some(
+        serde_json::from_value(json!({"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable"}]}))
+            .unwrap(),
+    );
+    let (store, ctx, server) = server_backend(csi_disks(vm()), Some(opened), csi()).await;
+    step(&store, ctx.clone()).await;
+    step(&store, ctx.clone()).await;
+    assert_eq!(status_of(&store).reason, "StorageReleased");
+    step(&store, ctx).await;
+    assert_eq!(
+        store.0.lock().unwrap().calls,
+        vec!["delete-pod", "record-release", "remove-pod-finalizer"]
     );
     server.abort();
 }
@@ -707,6 +730,10 @@ fn another_gate_or_an_already_bound_pod_does_not_prove_no_launch() {
         .unwrap()
         .retain(|g| g.name != OWNER_GATE);
     assert_eq!(exit(&pod), Exit::Unknown);
+    // Being deleted while unbound proves it, gate or not: the API refuses
+    // to bind a Pod with a deletion timestamp.
+    mark_deleting(&mut pod);
+    assert_eq!(exit(&pod), Exit::Clean);
 }
 
 #[tokio::test]
