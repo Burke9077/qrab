@@ -25,7 +25,7 @@ pub(crate) fn pod(code: Option<i32>) -> Pod {
     let state = code
         .map(|code| json!({"terminated":{"exitCode":code,"reason":"Completed"}}))
         .unwrap_or(json!({"running":{}}));
-    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"test-vm","namespace":"qrab","uid":"pod-uid","resourceVersion":"1","labels":{"app.kubernetes.io/name":"qrab","qrab.dev/owner-uid":"vm-uid"},"finalizers":[POD_FINALIZER],"ownerReferences":[{"apiVersion":"qrab.dev/v1alpha1","kind":"VirtualMachine","name":"test-vm","uid":"vm-uid","controller":true}]},"spec":{"containers":[{"name":"manager"}]},"status":{"phase":if code.is_some(){"Succeeded"}else{"Running"},"containerStatuses":[{"name":"manager","image":"image","imageID":"image","ready":false,"restartCount":0,"state":state}]}})).unwrap()
+    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"test-vm","namespace":"qrab","uid":"pod-uid","resourceVersion":"1","labels":{"app.kubernetes.io/name":"qrab","qrab.dev/owner-uid":"vm-uid"},"finalizers":[POD_FINALIZER],"ownerReferences":[{"apiVersion":"qrab.dev/v1alpha1","kind":"VirtualMachine","name":"test-vm","uid":"vm-uid","controller":true}]},"spec":{"nodeName":"node-one","containers":[{"name":"manager"}]},"status":{"phase":if code.is_some(){"Succeeded"}else{"Running"},"containerStatuses":[{"name":"manager","image":"image","imageID":"image","ready":false,"restartCount":0,"state":state}]}})).unwrap()
 }
 pub(crate) fn mark_deleting<K: Resource + serde::Serialize + serde::de::DeserializeOwned>(
     resource: &mut K,
@@ -542,6 +542,7 @@ async fn orphan_sweep_keeps_failed_or_foreign_tombstones() {
 fn gated_pod() -> Pod {
     let mut pod = pod(None);
     pod.status = None;
+    pod.spec.as_mut().unwrap().node_name = None;
     pod.spec.as_mut().unwrap().scheduling_gates = Some(
         serde_json::from_value(json!([{"name":OWNER_GATE},{"name":"example.com/another-gate"}]))
             .unwrap(),
@@ -707,6 +708,10 @@ fn another_gate_or_an_already_bound_pod_does_not_prove_no_launch() {
         .unwrap()
         .retain(|g| g.name != OWNER_GATE);
     assert_eq!(exit(&pod), Exit::Unknown);
+    // Being deleted while unbound proves it, gate or not: the API refuses
+    // to bind a Pod with a deletion timestamp.
+    mark_deleting(&mut pod);
+    assert_eq!(exit(&pod), Exit::Clean);
 }
 
 #[tokio::test]
