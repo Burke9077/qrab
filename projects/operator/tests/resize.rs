@@ -13,6 +13,7 @@ fn settings() -> Settings {
             "registry.example.org/qrab/manager@sha256:{}",
             "a".repeat(64)
         ),
+        vm_image_pull_policy: Default::default(),
         #[cfg(feature = "node-agent")]
         nic_addresses: None,
     }

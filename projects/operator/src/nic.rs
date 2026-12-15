@@ -177,11 +177,12 @@ pub fn render_anchor(
         "tolerations":[{"key":"node-role.kubernetes.io/control-plane","operator":"Exists","effect":"NoSchedule"}],
         "affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchFields":[{"key":"metadata.name","operator":"In","values":[node]}]}]}}},
         "readinessGates":[{"conditionType":qrab_node_agent::PLUMBED_CONDITION}],
-        "containers":[{"name":qrab_node_agent::ANCHOR_CONTAINER,"image":image,"imagePullPolicy":"Always","command":["qrab-manager"],"args":["anchor"],
+        "containers":[{"name":qrab_node_agent::ANCHOR_CONTAINER,"image":image,"imagePullPolicy":crate::resources::HASHED_PULL_POLICY,"command":["qrab-manager"],"args":["anchor"],
             "resources":{"requests":{"cpu":"5m","memory":"16Mi"},"limits":{"cpu":"100m","memory":"32Mi"}},
             "securityContext":security,"terminationMessagePolicy":"FallbackToLogsOnError"}]
     }});
     let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&pod)?));
+    crate::resources::set_pull_policy(&mut pod, settings.vm_image_pull_policy);
     annotations.insert(HASH.into(), json!(hash));
     pod["metadata"]["annotations"] = Value::Object(annotations);
     labels.extend(security_group_labels(nic));

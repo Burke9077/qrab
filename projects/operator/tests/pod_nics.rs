@@ -4,7 +4,7 @@
 use qrab_operator::{
     api::{self, VirtualMachine},
     meta, resources,
-    settings::Settings,
+    settings::{PullPolicy, Settings},
 };
 use serde_json::{Value, json};
 use support::{settings, vm};
@@ -94,6 +94,7 @@ fn nics_are_restricted_anchors_pinned_to_the_vm_node_and_gated_on_qrab_node_agen
     assert_eq!(containers.len(), 1);
     let container = &containers[0];
     assert_eq!(container["image"], settings().vm_image);
+    assert_eq!(container["imagePullPolicy"], "IfNotPresent");
     assert_eq!(container["command"], json!(["qrab-manager"]));
     assert_eq!(container["args"], json!(["anchor"]));
     assert_eq!(
@@ -139,6 +140,39 @@ fn nics_are_restricted_anchors_pinned_to_the_vm_node_and_gated_on_qrab_node_agen
     let moved =
         nic::render_anchor(&image, &settings(), &image.spec.nics[0], pool, "node-b").unwrap();
     assert!(!nic::anchor_matches(&anchor.pod, &moved));
+}
+
+#[test]
+fn the_pull_policy_leaves_anchor_hashes_so_an_upgrade_replaces_no_anchor() {
+    use qrab_operator::nic;
+    let vm = networked();
+    let pool = "qrab-nic-10-244-128-9";
+    let policies = [PullPolicy::IfNotPresent, PullPolicy::Always];
+    let anchors = policies.map(|policy| {
+        let settings = Settings {
+            vm_image_pull_policy: policy,
+            ..settings()
+        };
+        nic::render_anchor(&vm, &settings, &vm.spec.nics[0], pool, "node-b").unwrap()
+    });
+    for (policy, anchor) in policies.iter().zip(&anchors) {
+        let pod = serde_json::to_value(&anchor.pod).unwrap();
+        assert_eq!(
+            pod["spec"]["containers"][0]["imagePullPolicy"],
+            policy.as_str()
+        );
+        // The hash earlier releases wrote, which rendered `Always`, whatever
+        // QRAB_VM_IMAGE_PULL_POLICY says.
+        assert_eq!(
+            anchor.hash,
+            "2e62cf75a84e9bd8a11f9f60337f8f3703e44593b3509bf4e294bffc85c26832"
+        );
+        // An anchor created under either value, or by an earlier release,
+        // is still current under both.
+        for current in &anchors {
+            assert!(nic::anchor_matches(&anchor.pod, current));
+        }
+    }
 }
 
 #[test]
