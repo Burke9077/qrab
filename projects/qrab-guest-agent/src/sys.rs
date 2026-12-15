@@ -238,6 +238,30 @@ impl Platform for Linux {
     }
 
     fn shutdown(&self, mode: ShutdownMode) -> io::Result<()> {
+        // Ask the init system first, as qemu-ga does, so that services stop
+        // and filesystems unmount. The syscall below skips all of that.
+        let pid1 = std::fs::read("/proc/1/cmdline").ok();
+        let argv0 = pid1
+            .as_deref()
+            .and_then(|raw| raw.split(|b| *b == 0).next())
+            .map(String::from_utf8_lossy);
+        if let Some(argv) = shutdown_command(mode, std::process::id(), argv0.as_deref(), executable)
+        {
+            // A command that ran and failed is not retried with the syscall:
+            // a second request during a shutdown already under way fails
+            // too, and must not cut that shutdown short. qemu-ga does the same.
+            match std::process::Command::new(argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .status()
+            {
+                Ok(status) if status.success() => return Ok(()),
+                Ok(status) => {
+                    return Err(io::Error::other(format!("{} {status}", argv[0])));
+                }
+                Err(e) => eprintln!("qrab-guest-agent: {}: {e}; powering off directly", argv[0]),
+            }
+        }
         let command = match mode {
             ShutdownMode::Powerdown => RebootCommand::PowerOff,
             ShutdownMode::Halt => RebootCommand::Halt,
@@ -247,6 +271,56 @@ impl Platform for Linux {
         // reboot only returns on failure.
         rustix::system::reboot(command)?;
         Ok(())
+    }
+}
+
+fn executable(path: &str) -> bool {
+    rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+/// Names (argv[0] without its directory) of init systems that shut down in
+/// order when asked through `poweroff`, `halt`, `reboot` or `shutdown`.
+const INIT_SYSTEMS: &[&str] = &[
+    "init",
+    "systemd",
+    "openrc-init",
+    "runit",
+    "runit-init",
+    "s6-svscan",
+    "dinit",
+];
+
+/// The command that asks the guest's init system for `mode`, chosen as
+/// qemu-ga chooses it (qga/commands-posix.c): `/sbin/poweroff`,
+/// `/sbin/halt` or `/sbin/reboot` when executable, else `/sbin/shutdown`.
+/// `None` means power off directly: the agent is itself PID 1, PID 1 is not
+/// an init system (an initramfs whose /init is a shell script ignores the
+/// signal busybox's `poweroff` sends it), or no command exists.
+pub fn shutdown_command(
+    mode: ShutdownMode,
+    own_pid: u32,
+    pid1_argv0: Option<&str>,
+    executable: impl Fn(&str) -> bool,
+) -> Option<Vec<&'static str>> {
+    const REASON: &str = "hypervisor initiated shutdown";
+    if own_pid == 1 {
+        return None;
+    }
+    let name = pid1_argv0?.rsplit('/').next()?;
+    if !INIT_SYSTEMS.contains(&name) {
+        return None;
+    }
+    let (direct, flag) = match mode {
+        ShutdownMode::Powerdown => ("/sbin/poweroff", "-P"),
+        ShutdownMode::Halt => ("/sbin/halt", "-H"),
+        ShutdownMode::Reboot => ("/sbin/reboot", "-r"),
+    };
+    if executable(direct) {
+        Some(vec![direct])
+    } else if executable("/sbin/shutdown") {
+        Some(vec!["/sbin/shutdown", "-h", flag, "+0", REASON])
+    } else {
+        None
     }
 }
 
@@ -340,6 +414,80 @@ pub fn check_hook(path: &Path, require_root: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_asks_the_init_system_like_qemu_ga() {
+        let all = |_: &str| true;
+        assert_eq!(
+            shutdown_command(ShutdownMode::Powerdown, 812, Some("/sbin/init"), all),
+            Some(vec!["/sbin/poweroff"])
+        );
+        assert_eq!(
+            shutdown_command(
+                ShutdownMode::Reboot,
+                812,
+                Some("/usr/lib/systemd/systemd"),
+                all
+            ),
+            Some(vec!["/sbin/reboot"])
+        );
+        assert_eq!(
+            shutdown_command(ShutdownMode::Halt, 812, Some("init"), all),
+            Some(vec!["/sbin/halt"])
+        );
+        let only_shutdown = |p: &str| p == "/sbin/shutdown";
+        assert_eq!(
+            shutdown_command(
+                ShutdownMode::Powerdown,
+                812,
+                Some("/sbin/init"),
+                only_shutdown
+            ),
+            Some(vec![
+                "/sbin/shutdown",
+                "-h",
+                "-P",
+                "+0",
+                "hypervisor initiated shutdown"
+            ])
+        );
+        assert_eq!(
+            shutdown_command(ShutdownMode::Reboot, 812, Some("/sbin/init"), only_shutdown),
+            Some(vec![
+                "/sbin/shutdown",
+                "-h",
+                "-r",
+                "+0",
+                "hypervisor initiated shutdown"
+            ])
+        );
+    }
+
+    #[test]
+    fn shutdown_powers_off_directly_without_an_init_system() {
+        let all = |_: &str| true;
+        // An initramfs whose /init is a shell script: PID 1 is the shell.
+        assert_eq!(
+            shutdown_command(ShutdownMode::Powerdown, 812, Some("/bin/sh"), all),
+            None
+        );
+        // The agent is PID 1, or PID 1 is unreadable.
+        assert_eq!(
+            shutdown_command(ShutdownMode::Powerdown, 1, Some("/sbin/init"), all),
+            None
+        );
+        assert_eq!(
+            shutdown_command(ShutdownMode::Powerdown, 812, None, all),
+            None
+        );
+        // No command to run.
+        assert_eq!(
+            shutdown_command(ShutdownMode::Reboot, 812, Some("/sbin/init"), |_: &str| {
+                false
+            }),
+            None
+        );
+    }
 
     #[test]
     fn mountinfo_keeps_real_filesystems_once() {
