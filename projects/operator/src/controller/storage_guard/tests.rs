@@ -617,6 +617,28 @@ async fn a_gated_unscheduled_pod_can_be_cancelled_without_a_fence() {
 }
 
 #[tokio::test]
+async fn an_opened_pod_stopped_before_binding_is_released_without_a_fence() {
+    // The owner gate is open, but no node bound the Pod (its node was
+    // cordoned, for example) before the VM was stopped.
+    let mut opened = gated_pod();
+    opened.spec.as_mut().unwrap().scheduling_gates = None;
+    opened.status = Some(
+        serde_json::from_value(json!({"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable"}]}))
+            .unwrap(),
+    );
+    let (store, ctx, server) = server_backend(csi_disks(vm()), Some(opened), csi()).await;
+    step(&store, ctx.clone()).await;
+    step(&store, ctx.clone()).await;
+    assert_eq!(status_of(&store).reason, "StorageReleased");
+    step(&store, ctx).await;
+    assert_eq!(
+        store.0.lock().unwrap().calls,
+        vec!["delete-pod", "record-release", "remove-pod-finalizer"]
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_current_active_pod_with_admin_recovery_is_terminated_not_reported_healthy() {
     let mut vm = vm();
     vm.spec.running = true;
