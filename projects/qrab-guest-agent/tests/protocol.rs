@@ -23,6 +23,8 @@ struct Fake {
     log: Mutex<Vec<String>>,
     frozen: Mutex<Vec<PathBuf>>,
     fail_freeze: Option<PathBuf>,
+    /// A filesystem that cannot freeze, as FIFREEZE on vfat.
+    unfreezable: Option<PathBuf>,
 }
 
 impl Fake {
@@ -97,6 +99,9 @@ impl Platform for Fake {
         Ok(self.mounts.clone())
     }
     fn freeze(&self, mount: &Mount) -> std::io::Result<()> {
+        if self.unfreezable.as_ref() == Some(&mount.dir) {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
         if self.fail_freeze.as_ref() == Some(&mount.dir) {
             return Err(Errno::IO.into());
         }
@@ -448,6 +453,48 @@ async fn failed_freeze_thaws_what_was_frozen() {
 }
 
 #[tokio::test]
+async fn a_freeze_that_freezes_nothing_leaves_the_agent_thawed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fake = Fake::with_mounts(&["/", "/boot/efi"]);
+    fake.unfreezable = Some("/boot/efi".into());
+    let (agent, platform) = agent_with(fake, config(dir.path()));
+    let mut qga = connect(agent).await;
+    let mut list = GuestFsfreezeFreezeList::default();
+    list.mountpoints = Some(vec!["/boot/efi".into()]);
+    assert_eq!(qga.execute(&list).await.unwrap(), 0);
+    assert!(platform.log().is_empty());
+    // As qemu-ga: with nothing frozen, the status stays thawed and every
+    // command stays enabled.
+    assert!(!frozen(&mut qga).await);
+    qga.execute(&GuestFstrim::default()).await.unwrap();
+    assert_eq!(
+        qga.execute(&GuestFsfreezeFreeze::default()).await.unwrap(),
+        1
+    );
+    assert_eq!(platform.log(), ["freeze /"]);
+    qga.execute(&GuestFsfreezeThaw::default()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_freeze_that_freezes_nothing_arms_no_freeze_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.freeze_timeout = Duration::from_millis(300);
+    let mut fake = Fake::with_mounts(&["/", "/boot/efi"]);
+    fake.unfreezable = Some("/boot/efi".into());
+    let (agent, platform) = agent_with(fake, config);
+    // `/` is then frozen by something else in the guest: only an armed
+    // freeze timeout would thaw it.
+    platform.frozen.lock().unwrap().push("/".into());
+    let mut qga = connect(agent).await;
+    let mut list = GuestFsfreezeFreezeList::default();
+    list.mountpoints = Some(vec!["/boot/efi".into()]);
+    assert_eq!(qga.execute(&list).await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(platform.log().is_empty(), "{:?}", platform.log());
+}
+
+#[tokio::test]
 async fn watchdog_auto_thaws_an_abandoned_freeze() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config(dir.path());
@@ -651,7 +698,8 @@ async fn update_hook_timeout_kills_the_run() {
 #[tokio::test]
 async fn network_inventory_is_read_only_typed_and_reports_actual_flags() {
     let dir = tempfile::tempdir().unwrap();
-    let (agent, _) = agent_with(Fake::default(), config(dir.path()));
+    // One filesystem, so that the freeze below enters frozen state.
+    let (agent, _) = agent_with(Fake::with_mounts(&["/"]), config(dir.path()));
     let mut qga = connect(agent).await;
     let interfaces = qga
         .execute(&GuestNetworkGetInterfaces::default())
@@ -748,7 +796,8 @@ async fn secure_boot_database_inventory_and_signed_update_admission_use_the_type
     let (agent, platform) = agent_with(
         Fake {
             secure_databases: Some(expected.clone()),
-            ..Default::default()
+            // One filesystem, so that the freeze below enters frozen state.
+            ..Fake::with_mounts(&["/"])
         },
         config(dir.path()),
     );
@@ -786,6 +835,9 @@ async fn secure_boot_database_inventory_and_signed_update_admission_use_the_type
     assert_eq!(platform.log(), vec!["authenticated db append=false"]);
     qga.execute(&GuestFsfreezeFreeze::default()).await.unwrap();
     assert!(qga.execute(&valid).await.is_err());
-    assert_eq!(platform.log().len(), 1);
+    assert_eq!(
+        platform.log(),
+        vec!["authenticated db append=false", "freeze /"]
+    );
     qga.execute(&GuestFsfreezeThaw::default()).await.unwrap();
 }
