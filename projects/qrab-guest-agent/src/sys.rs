@@ -278,8 +278,9 @@ fn executable(path: &str) -> bool {
     rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
-/// Names (argv[0] without its directory) of init systems that shut down in
-/// order when asked through `poweroff`, `halt`, `reboot` or `shutdown`.
+/// Names (argv[0]'s first word without its directory) of init systems that
+/// shut down in order when asked through `poweroff`, `halt`, `reboot` or
+/// `shutdown`.
 const INIT_SYSTEMS: &[&str] = &[
     "init",
     "systemd",
@@ -306,7 +307,8 @@ pub fn shutdown_command(
     if own_pid == 1 {
         return None;
     }
-    let name = pid1_argv0?.rsplit('/').next()?;
+    // sysvinit overwrites its argv[0] with a title such as "init [2]".
+    let name = pid1_argv0?.split(' ').next()?.rsplit('/').next()?;
     if !INIT_SYSTEMS.contains(&name) {
         return None;
     }
@@ -434,6 +436,11 @@ mod tests {
         assert_eq!(
             shutdown_command(ShutdownMode::Halt, 812, Some("init"), all),
             Some(vec!["/sbin/halt"])
+        );
+        // sysvinit's process title, as /proc/1/cmdline shows it.
+        assert_eq!(
+            shutdown_command(ShutdownMode::Powerdown, 812, Some("init [2]"), all),
+            Some(vec!["/sbin/poweroff"])
         );
         let only_shutdown = |p: &str| p == "/sbin/shutdown";
         assert_eq!(
