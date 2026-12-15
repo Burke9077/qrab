@@ -75,6 +75,16 @@ impl AgentOp {
         }
     }
 
+    /// Requests whose commands a frozen agent still runs (ping, freeze
+    /// status, thaw, qrab-guest-agent's update status): a command list read
+    /// while the guest was frozen never refuses them.
+    fn runs_while_frozen(&self) -> bool {
+        matches!(
+            self,
+            Self::Ping(_) | Self::FreezeStatus(_) | Self::Thaw(_) | Self::UpdateStatus(_)
+        )
+    }
+
     fn abandoned(&self) -> bool {
         match self {
             Self::Ping(r) | Self::Reboot(r) => r.is_closed(),
@@ -207,6 +217,8 @@ async fn worker(
         .with_handshake_timeout(timings.handshake)
         .with_command_timeout(timings.command)
         .with_max_message_bytes(1024 * 1024);
+    // A request held over from a session that went stale, for the next one.
+    let mut pending = None;
     loop {
         // Requests queue during one bounded handshake attempt. QEMU accepts
         // the socket even when no agent runs, so absence shows as a timeout.
@@ -224,18 +236,31 @@ async fn worker(
                     "{}",
                     serde_json::json!({"event":"guest_agent_connected","version":version})
                 );
-                if !serve(qga, &timings, &mut ops, &status).await {
-                    return;
+                match serve(qga, &timings, &mut ops, &status, pending.take()).await {
+                    Ended::Stopped => return,
+                    Ended::Lost => eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"guest_agent_disconnected","error":status.borrow().last_error})
+                    ),
+                    Ended::Stale(op) => {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"event":"guest_agent_reconnecting","reason":"thawed"})
+                        );
+                        pending = Some(op);
+                        continue;
+                    }
                 }
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"event":"guest_agent_disconnected","error":status.borrow().last_error})
-                );
             }
-            Err(error) => status.send_modify(|s| {
-                s.connected = false;
-                s.last_error = Some(error.to_string());
-            }),
+            Err(error) => {
+                status.send_modify(|s| {
+                    s.connected = false;
+                    s.last_error = Some(error.to_string());
+                });
+                if let Some(op) = pending.take() {
+                    op.fail("guest agent is not connected");
+                }
+            }
         }
         let retry = tokio::time::sleep(timings.retry);
         tokio::pin!(retry);
@@ -251,22 +276,99 @@ async fn worker(
     }
 }
 
-/// Returns false when the op channel closed and the worker should end.
+/// How a session ended.
+enum Ended {
+    /// The op channel closed: the worker ends.
+    Stopped,
+    /// The session closed: reconnect after the retry delay.
+    Lost,
+    /// The session was opened while the guest was frozen, and the guest has
+    /// thawed since: reconnect at once and serve this request there.
+    Stale(AgentOp),
+}
+
+/// Serves `pending`, then requests and pings until the session ends.
 async fn serve(
     mut qga: Qga,
     timings: &AgentTimings,
     ops: &mut mpsc::Receiver<AgentOp>,
     status: &watch::Sender<AgentStatus>,
-) -> bool {
+    mut pending: Option<AgentOp>,
+) -> Ended {
     let mut ping = tokio::time::interval(timings.ping);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
+    // An agent lists its commands as they are when the session opens; a
+    // frozen one disables freezing and most other commands, and the client
+    // refuses them from that list for as long as the session lasts. Such a
+    // session reads the freeze state before each request its list would
+    // refuse (not ping, freeze status, thaw or update status), and is
+    // replaced once the guest is thawed, however that happened. A guest that
+    // disables freezing while thawed (qemu-ga --block-rpcs) is not affected.
+    let mut failure = None;
+    let opened_frozen = qga
+        .commands()
+        .is_some_and(|c| c.is_disabled("guest-fsfreeze-freeze"))
+        && match read_frozen(&mut qga, timings.read).await {
+            Ok(true) => true,
+            // Thawed: the agent blocks freezing for good, or it thawed after
+            // it listed its commands. A fresh list tells which.
+            Ok(false) => match lists_freeze_enabled(&mut qga, timings.read).await {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    false
+                }
+            },
+            Err(error) => {
+                failure = Some(error.to_string());
+                false
+            }
+        };
+    if qga.is_closed() {
+        // A connect-time read dropped the session: it outlasted its bound,
+        // or the agent closed the socket.
+        if let Some(op) = pending.take() {
+            op.fail("guest agent is not connected");
+        }
+        status.send_modify(|s| {
+            s.connected = false;
+            s.connected_since_unix_ms = None;
+            s.last_error = failure.or_else(|| Some(Error::AgentTimeout.to_string()));
+        });
+        return Ended::Lost;
+    }
     loop {
+        // A request held over is served here as it is, so that each request
+        // costs at most one reconnect, whatever the guest reports.
+        let next = async {
+            match pending.take() {
+                Some(op) => Some((op, true)),
+                None => ops.recv().await.map(|op| (op, false)),
+            }
+        };
         let healthy = tokio::select! {
-            op = ops.recv() => match op {
-                Some(op) if op.abandoned() => continue,
-                Some(op) => execute(&mut qga, op, timings.read).await,
-                None => return false,
+            op = next => match op {
+                Some((op, _)) if op.abandoned() => continue,
+                Some((op, false)) if opened_frozen && !op.runs_while_frozen() => {
+                    match read_frozen(&mut qga, timings.read).await {
+                        Ok(false) => return Ended::Stale(op),
+                        // The read dropped the session (it outlasted its
+                        // bound, or the agent closed the socket); the request
+                        // itself was never sent.
+                        Err(error) if qga.is_closed() => {
+                            op.reject(|| {
+                                Error::GuestAgent(
+                                    "no answer to the freeze-status read; the request was not sent".into(),
+                                )
+                            });
+                            Err(error.to_string())
+                        }
+                        _ => execute(&mut qga, op, timings.read).await,
+                    }
+                }
+                Some((op, _)) => execute(&mut qga, op, timings.read).await,
+                None => return Ended::Stopped,
             },
             _ = ping.tick() => {
                 let ping = tokio::time::timeout(timings.read, qga.execute(&GuestPing::default())).await;
@@ -282,9 +384,27 @@ async fn serve(
                 s.connected = false;
                 s.connected_since_unix_ms = None;
             });
-            return true;
+            return Ended::Lost;
         }
     }
+}
+
+/// Whether the guest's filesystems are frozen, read within `limit`.
+async fn read_frozen(qga: &mut Qga, limit: Duration) -> Result<bool> {
+    let read =
+        tokio::time::timeout(limit, qga.execute(&GuestFsfreezeStatusCommand::default())).await;
+    Ok(freeze_state(expire(qga, read)?)? == FreezeState::Frozen)
+}
+
+/// Whether the agent's command list, read again now within `limit`,
+/// enables freezing.
+async fn lists_freeze_enabled(qga: &mut Qga, limit: Duration) -> Result<bool> {
+    let read = tokio::time::timeout(limit, qga.execute(&GuestInfo::default())).await;
+    Ok(expire(qga, read)?
+        .supported_commands
+        .unwrap_or_default()
+        .iter()
+        .any(|c| c.name == "guest-fsfreeze-freeze" && c.enabled))
 }
 
 /// A read that outlasted its deadline may still be answered by the guest:
@@ -734,5 +854,220 @@ mod tests {
             qga.execute(&GuestPing::default()).await.unwrap();
             server.await.unwrap();
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Guest {
+        Honest,
+        /// Freezing disabled for good, as by `qemu-ga --block-rpcs`.
+        Blocked,
+        /// Every freeze-status read flips the state it reports.
+        Flipping,
+        /// Thaws by itself right after it lists its commands frozen: its
+        /// freeze timeout fires between the handshake and the first read.
+        ThawsAfterListing,
+    }
+
+    /// A guest agent that lists its commands as qemu-ga does: while frozen,
+    /// only the frozen allowlist is enabled. Records each session's commands.
+    fn spawn_guest(
+        listener: UnixListener,
+        frozen: Arc<std::sync::atomic::AtomicBool>,
+        guest: Guest,
+    ) -> Arc<std::sync::Mutex<Vec<Vec<String>>>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sessions.clone();
+        tokio::spawn(async move {
+            let cmd = |n: &str, e: bool| json!({"name": n, "enabled": e, "success-response": true});
+            loop {
+                let mut session = QgaSession::accept(&listener).await.unwrap();
+                session.handle_sync().await.unwrap();
+                assert_eq!(session.recv_command().await.unwrap().0, "guest-info");
+                let info = |thawed: bool| {
+                    json!({"version":"10.2.1","supported_commands":[
+                        cmd("guest-sync-delimited", true), cmd("guest-sync", true),
+                        cmd("guest-ping", true), cmd("guest-info", true),
+                        cmd("guest-fsfreeze-status", true), cmd("guest-fsfreeze-thaw", true),
+                        cmd("guest-fsfreeze-freeze", thawed && guest != Guest::Blocked),
+                        cmd("guest-fsfreeze-freeze-list", thawed && guest != Guest::Blocked),
+                    ]})
+                };
+                session
+                    .send_return(info(!frozen.load(SeqCst)))
+                    .await
+                    .unwrap();
+                if guest == Guest::ThawsAfterListing {
+                    frozen.store(false, SeqCst);
+                }
+                log.lock().unwrap().push(Vec::new());
+                while let Ok((name, _)) = session.recv_command().await {
+                    log.lock().unwrap().last_mut().unwrap().push(name.clone());
+                    let reply = match name.as_str() {
+                        "guest-fsfreeze-status" => {
+                            let was = match guest {
+                                Guest::Flipping => frozen.fetch_xor(true, SeqCst),
+                                _ => frozen.load(SeqCst),
+                            };
+                            json!(if was { "frozen" } else { "thawed" })
+                        }
+                        "guest-info" => info(!frozen.load(SeqCst)),
+                        "guest-fsfreeze-thaw" => json!(i64::from(frozen.swap(false, SeqCst))),
+                        "guest-fsfreeze-freeze" => json!(i64::from(!frozen.swap(true, SeqCst))),
+                        _ => json!({}),
+                    };
+                    session.send_return(reply).await.unwrap();
+                }
+            }
+        });
+        sessions
+    }
+
+    #[tokio::test]
+    async fn a_session_opened_frozen_freezes_again_after_the_thaw() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qga.sock");
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sessions = spawn_guest(
+            UnixListener::bind(&path).unwrap(),
+            frozen.clone(),
+            Guest::Honest,
+        );
+        let agent = GuestAgent::spawn(path, fast());
+        wait_connected(&agent, true).await;
+        assert_eq!(call(&agent, AgentOp::Thaw).await.unwrap(), 1);
+        // The session's command list was read while frozen; the next freeze
+        // must still reach the guest, at once.
+        let freeze = call(&agent, |r| AgentOp::Freeze(None, r)).await;
+        assert_eq!(freeze.unwrap(), 1);
+        let sessions = sessions.lock().unwrap().clone();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert_eq!(sessions[1], ["guest-fsfreeze-freeze"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_opened_frozen_freezes_again_after_the_guest_thaws() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qga.sock");
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sessions = spawn_guest(
+            UnixListener::bind(&path).unwrap(),
+            frozen.clone(),
+            Guest::Honest,
+        );
+        let agent = GuestAgent::spawn(path, fast());
+        wait_connected(&agent, true).await;
+        assert_eq!(
+            call(&agent, AgentOp::FreezeStatus).await.unwrap(),
+            FreezeState::Frozen
+        );
+        // The guest thaws without the manager: qrab-guest-agent's freeze
+        // timeout.
+        frozen.store(false, std::sync::atomic::Ordering::SeqCst);
+        let freeze = call(&agent, |r| AgentOp::Freeze(None, r)).await;
+        assert_eq!(freeze.unwrap(), 1);
+        let sessions = sessions.lock().unwrap().clone();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert_eq!(sessions[1], ["guest-fsfreeze-freeze"]);
+    }
+
+    #[tokio::test]
+    async fn a_freeze_the_guest_disables_for_good_causes_no_reconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qga.sock");
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sessions = spawn_guest(
+            UnixListener::bind(&path).unwrap(),
+            frozen.clone(),
+            Guest::Blocked,
+        );
+        let agent = GuestAgent::spawn(path, fast());
+        wait_connected(&agent, true).await;
+        for _ in 0..3 {
+            let refused = call(&agent, |r| AgentOp::Freeze(None, r)).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(Error::Protocol(qapi_protocol::Error::Unavailable { .. }))
+                ),
+                "{refused:?}"
+            );
+        }
+        call(&agent, AgentOp::Ping).await.unwrap();
+        let sessions = sessions.lock().unwrap().clone();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert!(!sessions[0].contains(&"guest-fsfreeze-freeze".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_flips_its_freeze_state_costs_one_reconnect_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qga.sock");
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sessions = spawn_guest(UnixListener::bind(&path).unwrap(), frozen, Guest::Flipping);
+        let agent = GuestAgent::spawn(path, fast());
+        wait_connected(&agent, true).await;
+        // Frozen when the session opens, thawed before the request: one
+        // reconnect, where frozen again. The request is then served there.
+        let refused = call(&agent, |r| AgentOp::Freeze(None, r)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Protocol(qapi_protocol::Error::Unavailable { .. }))
+            ),
+            "{refused:?}"
+        );
+        let sessions = sessions.lock().unwrap().clone();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+    }
+
+    #[tokio::test]
+    async fn requests_a_frozen_agent_runs_read_no_status_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qga.sock");
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sessions = spawn_guest(
+            UnixListener::bind(&path).unwrap(),
+            frozen.clone(),
+            Guest::Honest,
+        );
+        let agent = GuestAgent::spawn(path, fast());
+        wait_connected(&agent, true).await;
+        call(&agent, AgentOp::Ping).await.unwrap();
+        assert_eq!(call(&agent, AgentOp::Thaw).await.unwrap(), 1);
+        let sessions = sessions.lock().unwrap().clone();
+        assert_eq!(
+            sessions,
+            [["guest-fsfreeze-status", "guest-ping", "guest-fsfreeze-thaw"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_thaws_right_after_listing_its_commands_is_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qga.sock");
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sessions = spawn_guest(
+            UnixListener::bind(&path).unwrap(),
+            frozen.clone(),
+            Guest::ThawsAfterListing,
+        );
+        let agent = GuestAgent::spawn(path, fast());
+        wait_connected(&agent, true).await;
+        let freeze = call(&agent, |r| AgentOp::Freeze(None, r)).await;
+        assert_eq!(freeze.unwrap(), 1);
+        let sessions = sessions.lock().unwrap().clone();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        // The connect-time read says thawed, the fresh list enables freezing,
+        // and the request's own read finds the guest thawed.
+        assert_eq!(
+            sessions[0],
+            [
+                "guest-fsfreeze-status",
+                "guest-info",
+                "guest-fsfreeze-status"
+            ]
+        );
+        assert_eq!(sessions[1], ["guest-fsfreeze-freeze"]);
     }
 }
