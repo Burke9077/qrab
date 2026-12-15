@@ -142,6 +142,50 @@ fn nics_are_restricted_anchors_pinned_to_the_vm_node_and_gated_on_qrab_node_agen
 }
 
 #[test]
+fn anchors_tolerate_a_cordoned_node_without_replacing_live_anchors() {
+    use qrab_operator::nic;
+    let cordon =
+        json!({"key":"node.kubernetes.io/unschedulable","operator":"Exists","effect":"NoSchedule"});
+    let vm = networked();
+    let pool = "qrab-nic-10-244-128-9";
+    let anchor = nic::render_anchor(&vm, &settings(), &vm.spec.nics[0], pool, "node-b").unwrap();
+    let pod = serde_json::to_value(&anchor.pod).unwrap();
+    let tolerations = pod["spec"]["tolerations"].as_array().unwrap();
+    assert!(tolerations.contains(&cordon));
+    // The toleration is outside the template hash: this is the hash the
+    // template had before it, so an upgrade replaces no anchor.
+    assert_eq!(
+        anchor.hash,
+        "2e62cf75a84e9bd8a11f9f60337f8f3703e44593b3509bf4e294bffc85c26832"
+    );
+    // An anchor created without it is still current. anchor_matches reads
+    // only the hash and the identity labels, so the literal above is what
+    // guards the upgrade.
+    let mut earlier = pod.clone();
+    earlier["spec"]["tolerations"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|t| t != &cordon);
+    let earlier: k8s_openapi::api::core::v1::Pod = serde_json::from_value(earlier).unwrap();
+    assert!(nic::anchor_matches(&earlier, &anchor));
+    // The VM Pod still stays off a cordoned node.
+    let boot = resources::GuestSize::of(&vm);
+    let endpoints =
+        [("lan", "10.244.128.9"), ("backup", "10.244.128.10")].map(|(name, ip)| nic::NicEndpoint {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+        });
+    let desired = resources::render_attached(&vm, &settings(), boot, &endpoints).unwrap();
+    let vm_pod = serde_json::to_value(&desired.pod).unwrap();
+    assert!(
+        !vm_pod["spec"]["tolerations"]
+            .as_array()
+            .unwrap()
+            .contains(&cordon)
+    );
+}
+
+#[test]
 fn vm_config_nics_carry_only_their_id_and_mac() {
     use qrab_operator::nic::NicEndpoint;
     let vm = networked();
